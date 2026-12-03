@@ -6,19 +6,21 @@
 class AllocationEngine {
     constructor(prices, economic) {
         this.prices = prices;
-        this.economic = economic;
+        this.economic = economic || {};
     }
 
     getCurrentPrice(ticker) {
         if (ticker === 'USD') return 1;
         const arr = this.prices[ticker];
-        return arr && arr.length ? arr[arr.length - 1] : null;
+        const price = arr?.[arr.length - 1];
+        return Number.isFinite(price) && price > 0 ? price : null;
     }
 
     getPriceNDaysAgo(ticker, n) {
         const arr = this.prices[ticker];
-        if (!arr || arr.length < 2) return null;
-        return arr[Math.max(0, arr.length - 1 - n)];
+        if (!arr || arr.length <= n) return null;
+        const price = arr[arr.length - 1 - n];
+        return Number.isFinite(price) && price > 0 ? price : null;
     }
 
     getReturn(ticker, days) {
@@ -29,8 +31,8 @@ class AllocationEngine {
     }
 
     getMomentumScore(ticker, periods = [21, 63, 126, 252]) {
-        const values = periods.map(days => this.getReturn(ticker, days)).filter(v => v !== null);
-        return values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
+        const values = periods.map(days => this.getReturn(ticker, days));
+        return values.length && values.every(Number.isFinite) ? values.reduce((a, b) => a + b, 0) / values.length : null;
     }
 
     getWeightedMomentumScore(ticker) {
@@ -41,22 +43,20 @@ class AllocationEngine {
             { days: 252, weight: 1 }
         ];
         let score = 0;
-        let found = false;
         for (const part of parts) {
             const ret = this.getReturn(ticker, part.days);
-            if (ret !== null) {
-                score += ret * part.weight;
-                found = true;
-            }
+            if (ret === null) return null;
+            score += ret * part.weight;
         }
-        return found ? score : null;
+        return score;
     }
 
     getSMA(ticker, period) {
         const arr = this.prices[ticker];
         if (!arr || arr.length < period) return null;
         const slice = arr.slice(arr.length - period);
-        return slice.reduce((a, b) => a + b, 0) / period;
+        return slice.every(price => Number.isFinite(price) && price > 0)
+            ? slice.reduce((a, b) => a + b, 0) / period : null;
     }
 
     getSmaMomentum(ticker, period) {
@@ -667,6 +667,94 @@ class AllocationEngine {
         if (ticker === '284430.KS') return '혼합';
         if (ticker === 'USD') return '현금';
         return '기타';
+    }
+
+    static DAY_MS = 86400000;
+    // Calendar-day tolerances allow for weekends, holidays, and monthly releases.
+    static MAX_AGE = { price: 10, unemployment: 70, dividend: 14, spread: 10 };
+
+    getDataDateLabel() {
+        const dates = this.prices?.meta?.dateRange;
+        const e = this.economic;
+        return [
+            '가격 종가: ' + (dates?.to || '미확인'),
+            '경제지표 파일 갱신: ' + (e.lastUpdated || '미확인'),
+            '실업률: ' + (e.unemployment?.at(-1)?.date || '미확인'),
+            '배당수익률: ' + (e.sp500_dividend_yield?.date || '미확인'),
+            '금리차: ' + (e.t10y3m_spread?.date || '미확인')
+        ].join(' · ');
+    }
+
+    isFresh(value, maxDays, now) {
+        const day = Date.parse(value);
+        const age = (now - day) / AllocationEngine.DAY_MS;
+        return Number.isFinite(age) && age >= -1 && age <= maxDays;
+    }
+
+    getDataIssue(strategy, now = Date.now()) {
+        const age = AllocationEngine.MAX_AGE;
+        if (!this.isFresh(this.prices?.meta?.dateRange?.to, age.price, now))
+            return '가격 기준일이 오래됐거나 확인되지 않습니다.';
+        const sma = (tickers, count) => tickers.every(t => this.getSMA(t, count) !== null);
+        const returns = (tickers, count) => tickers.every(t => this.getReturn(t, count) !== null);
+        const complete = tickers => tickers.every(t => this.getCurrentPrice(t) !== null);
+        const p = '필요한 종목의 가격 이력이 부족합니다.';
+        const e = this.economic;
+        if (['LAA', 'RAA'].includes(strategy)) {
+            const u = e.unemployment?.slice(-13) ?? [];
+            const consecutive = u.length === 13 && u.every((x, i) => {
+                if (!Number.isFinite(x?.value) || !/^\d{4}-(0[1-9]|1[0-2])-01$/.test(x?.date)) return false;
+                if (i === 0) return true;
+                const prior = new Date(u[i - 1].date);
+                prior.setUTCMonth(prior.getUTCMonth() + 1);
+                return prior.toISOString().slice(0, 10) === x.date;
+            });
+            if (!consecutive || !this.isFresh(u.at(-1)?.date, age.unemployment, now))
+                return '최신 실업률 또는 연속 13개월 자료가 없습니다.';
+        }
+        switch (strategy) {
+        case 'PAA':
+            if (!sma(['SPY','IWM','QQQ','VGK','EWJ','EEM','VNQ','PDBC','GLD','TLT','HYG','LQD'], 252) || !complete(['IEF'])) return p;
+            break;
+        case 'LAA':
+            if (!sma(['SPY'], 200) || !complete(['IWD','QQQ','IEF','GLD','SHY'])) return p;
+            break;
+        case 'RAA':
+            if (!returns(['VWO','BND'], 252) || !complete(['QQQ','IWN','IEF','TLT','GLD'])) return p;
+            break;
+        case 'DGA':
+            if (!Number.isFinite(e.sp500_dividend_yield?.value) || !this.isFresh(e.sp500_dividend_yield?.date, age.dividend, now))
+                return '최신 S&P 500 배당수익률이 없습니다.';
+            if (!Number.isFinite(e.t10y3m_spread?.value) || !this.isFresh(e.t10y3m_spread?.date, age.spread, now))
+                return '최신 10년-3개월 금리차가 없습니다.';
+            if (!sma(['TIP'], 252) || !returns(['QQQ','SCHD'], 252) || !sma(['BIL','TLT','PDBC'], 126)) return p;
+            break;
+        case 'DUAL':
+            if (!returns(['SPY','EFA','BIL'], 252) || !complete(['AGG'])) return p;
+            break;
+        case 'CDM':
+            if (!returns(['SPY','EFA','LQD','HYG','VNQ','REM','TLT','GLD','BIL'], 252)) return p;
+            break;
+        case 'VAA':
+            if (!returns(['SPY','EFA','EEM','AGG','LQD','SHY','IEF'], 252)) return p;
+            break;
+        case 'DAA':
+            if (!returns(['SPY','IWM','QQQ','VGK','EWJ','EEM','VNQ','PDBC','GLD','TLT','HYG','LQD','SHY','IEF','VWO','BND'], 252)) return p;
+            break;
+        }
+        return null;
+    }
+
+    calculateResult(strategy, now = Date.now()) {
+        const issue = this.getDataIssue(strategy, now);
+        if (issue) return { rows: [], issue };
+        const rows = this.calculate(strategy);
+        const total = rows.reduce((sum, row) => sum + row.allocation, 0);
+        if (Math.abs(total - 1) > 1e-8 || rows.some(row =>
+            !Number.isFinite(row.allocation) || row.allocation < 0 ||
+            (row.allocation > 0 && !Number.isFinite(row.price))))
+            return { rows: [], issue: '필요한 자산 또는 배분 결과가 완전하지 않습니다.' };
+        return { rows, issue: null };
     }
 
     calculate(strategy) {

@@ -35,9 +35,15 @@ class Renderer {
         tableBody.innerHTML = '';
         if (footnote) footnote.innerHTML = '';
 
+        this.updateTimestamp();
         let data;
         try {
-            data = this.engine.calculate(strategy);
+            const { rows, issue } = this.engine.calculateResult(this.currentStrategy);
+            if (issue) {
+                this.showError(tableBody, '산출 불가: ' + issue);
+                return;
+            }
+            data = rows;
         } catch (e) {
             console.error('[Renderer] calculate error:', e);
             this.showError(tableBody, '계산 중 오류가 발생했습니다.');
@@ -54,7 +60,6 @@ class Renderer {
         this.prepareFootnoteToggle(footnote);
         this.renderDecisionExplanation(strategy, data);
         this.bindCalculation();
-        this.updateTimestamp();
         this.preparePriceChart(data);
     }
 
@@ -843,10 +848,15 @@ class Renderer {
     }
 
     updateTimestamp() {
-        const el = document.getElementById('lastUpdated');
-        if (el && this.engine.prices && this.engine.prices.meta) {
-            el.textContent = 'Updated: ' + (this.engine.prices.meta.lastUpdated || 'N/A');
+        let el = document.getElementById('lastUpdated');
+        if (!el) {
+            const header = document.querySelector('.page-header');
+            if (!header) return;
+            el = document.createElement('div');
+            el.id = 'lastUpdated';
+            header.appendChild(el);
         }
+        el.textContent = this.engine.getDataDateLabel();
     }
 
     showError(tableBody, msg) {

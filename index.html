@@ -106,8 +106,7 @@
                 const { prices, economic } = await loader.loadAll();
                 const engine = new AllocationEngine(prices, economic);
 
-                const updated = prices?.meta?.lastUpdated || economic?.lastUpdated;
-                if (updated) document.getElementById('lastUpdated').textContent = 'Updated: ' + updated;
+                document.getElementById('lastUpdated').textContent = engine.getDataDateLabel();
 
                 const strategies = [
                     ['KORETF_STABLE', '한국 ETF 정적배분 - 안정형', 'koretf-stable.html'],
@@ -132,15 +131,16 @@
 
                 const tbody = document.getElementById('indexBody');
                 strategies.forEach(([sid, name, href]) => {
-                    const result = engine.calculate(sid);
-                    const assets = result
+                    const { rows, issue } = engine.calculateResult(sid);
+                    const assets = rows
                         .filter(r => r.allocation > 0)
                         .map(r => (r.displayName || r.ticker) + ' ' + Math.round(r.allocation*100) + '%')
                         .join(', ');
 
                     const tr = document.createElement('tr');
                     tr.innerHTML = '<td><a href="' + (href || (sid.toLowerCase() + '.html')) + '">' + name + '</a></td>' +
-                                   '<td>' + (assets || '현금 100%') + '</td>';
+                                   '<td></td>';
+                    tr.lastElementChild.textContent = issue ? '산출 불가: ' + issue : assets;
                     tbody.appendChild(tr);
                 });
 

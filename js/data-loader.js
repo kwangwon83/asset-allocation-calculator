@@ -31,16 +31,20 @@ class DataLoader {
             // otherwise hide the new prices.
             const version = Date.now();
             const source = this.getDataSource();
-            const [pricesRes, economicRes] = await Promise.all([
-                fetch(`${source.pricesUrl}?v=${version}`, { cache: 'no-store' }),
-                fetch(`${source.economicUrl}?v=${version}`, { cache: 'no-store' })
+            const load = async (url) => {
+                const response = await fetch(`${url}?v=${version}`, { cache: 'no-store' });
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                return response.json();
+            };
+            const [prices, economic] = await Promise.all([
+                load(source.pricesUrl),
+                load(source.economicUrl).catch(err => {
+                    console.warn('Economic data unavailable:', err);
+                    return {};
+                })
             ]);
-
-            if (!pricesRes.ok) throw new Error(`Failed to load prices.json from ${source.label}`);
-            if (!economicRes.ok) throw new Error(`Failed to load economic.json from ${source.label}`);
-
-            this.prices = await pricesRes.json();
-            this.economic = await economicRes.json();
+            this.prices = prices;
+            this.economic = economic;
 
             return { prices: this.prices, economic: this.economic };
         } catch (err) {
