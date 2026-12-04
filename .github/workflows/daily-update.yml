@@ -25,9 +25,16 @@ jobs:
           python-version: '3.11'
 
       - name: Update market data files
-        run: python scripts/update-prices.py
-        env:
-          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+        id: update
+        shell: bash
+        run: |
+          status=0
+          python scripts/update-prices.py || status=$?
+          if [ "$status" = "2" ]; then
+            echo "partial=true" >> "$GITHUB_OUTPUT"
+          else
+            exit "$status"
+          fi
 
       - name: Commit and push to data branch
         run: |
@@ -43,3 +50,9 @@ jobs:
 
           git commit -m "chore(data): update market data $(date -u +%Y-%m-%d)"
           git push origin HEAD:data
+
+      - name: Flag incomplete refresh after saving available observations
+        if: steps.update.outputs.partial == 'true'
+        run: |
+          echo "::error::One or more data sources did not refresh. See the source-specific update logs."
+          exit 1
