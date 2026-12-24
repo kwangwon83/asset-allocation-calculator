@@ -23,6 +23,7 @@ Notes
 """
 
 import json
+import math
 import os
 import re
 import sys
@@ -44,8 +45,9 @@ TICKERS = [
 
 OUTPUT_PATH = "data/prices.json"
 ECONOMIC_OUTPUT_PATH = "data/economic.json"
-TRADING_DAYS = 252
-LOOKBACK_DAYS = 370
+TRADING_DAYS = 253  # 252-session return needs the latest close and 252 prior closes.
+LOOKBACK_DAYS = 465  # Buffer for US/KR holidays and missing sessions.
+PARTIAL_UPDATE_EXIT = 2
 USE_ADJUSTED_CLOSE = True
 
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
@@ -161,7 +163,7 @@ def fetch_ticker(symbol, from_date, to_date):
 
     price_by_date = {}
     for ts, price in zip(timestamps, selected_prices):
-        if price is None:
+        if not isinstance(price, (float, int)) or not math.isfinite(price) or price <= 0:
             continue
         date_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
         price_by_date[date_str] = round(float(price), 2)
@@ -192,7 +194,7 @@ def build_aligned_payload(price_maps):
         raise RuntimeError("No common trading dates across fetched tickers.")
 
     aligned_dates = sorted(common_dates)[-TRADING_DAYS:]
-    if len(aligned_dates) < 10:
+    if len(aligned_dates) < TRADING_DAYS:
         raise RuntimeError(f"Only {len(aligned_dates)} common trading dates found.")
 
     KST = timezone(timedelta(hours=9))
@@ -242,7 +244,7 @@ def fetch_unemployment():
     for row in rows:
         period = row.get("period", "")
         value = row.get("value")
-        if not period.startswith("M") or not value or value == "-":
+        if not re.fullmatch(r"M(0[1-9]|1[0-2])", period) or not value or value == "-":
             continue
         month = int(period[1:])
         date = f"{int(row['year']):04d}-{month:02d}-01"
@@ -276,23 +278,26 @@ def fetch_t10y3m_spread():
     except Exception as e:
         print(f"  [T10Y3M] FRED fetch failed, using Yahoo yield proxy: {e}")
 
-    tnx = fetch_latest_yahoo_close("^TNX")
-    irx = fetch_latest_yahoo_close("^IRX")
+    tnx = fetch_yahoo_yield_history("^TNX")
+    irx = fetch_yahoo_yield_history("^IRX")
+    common_dates = tnx.keys() & irx.keys()
+    if not common_dates:
+        raise RuntimeError("Yahoo yield proxies have no shared dates.")
+    date = max(common_dates)
     return {
-        "date": tnx["date"],
-        "value": round(tnx["value"] - irx["value"], 4),
+        "date": date,
+        "value": round(tnx[date] - irx[date], 4),
         "source": "Yahoo Finance ^TNX - ^IRX proxy"
     }
 
 
-def fetch_latest_yahoo_close(symbol):
+def fetch_yahoo_yield_history(symbol):
     to_date = datetime.now().strftime("%Y-%m-%d")
     from_date = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
     prices = fetch_ticker(symbol, from_date, to_date)
     if not prices:
         raise RuntimeError(f"Could not fetch Yahoo proxy ticker {symbol}.")
-    date = sorted(prices)[-1]
-    return {"date": date, "value": prices[date]}
+    return prices
 
 
 def fetch_sp500_dividend_yield():
@@ -306,17 +311,33 @@ def fetch_sp500_dividend_yield():
     if not value_match:
         raise RuntimeError("Could not parse S&P 500 dividend yield value.")
     date_match = re.search(r"Updated\s+([A-Za-z]+\s+\d{1,2},\s+\d{4})", snippet)
+    if not date_match:
+        raise RuntimeError("Could not verify the S&P 500 dividend yield observation date.")
     return {
-        "date": date_match.group(1) if date_match else datetime.now().strftime("%Y-%m-%d"),
+        "date": datetime.strptime(date_match.group(1), "%B %d, %Y").date().isoformat(),
         "value": float(value_match.group(1)),
-        "threshold": 1.6
+        "threshold": 1.6,
+        "source": SP500_DIVIDEND_YIELD_URL,
     }
 
 
-def build_economic_payload(prices_payload):
-    unemployment = fetch_unemployment()
-    t10y3m = fetch_t10y3m_spread()
-    sp500_dividend_yield = fetch_sp500_dividend_yield()
+def build_economic_payload(prices_payload, previous):
+    sources = {
+        "unemployment": fetch_unemployment,
+        "t10y3m_spread": fetch_t10y3m_spread,
+        "sp500_dividend_yield": fetch_sp500_dividend_yield,
+    }
+    values = {}
+    failed = []
+    for key, fetch in sources.items():
+        try:
+            values[key] = fetch()
+        except Exception as error:
+            failed.append(key)
+            values[key] = previous.get(key)
+            url = error.url if isinstance(error, urllib.error.HTTPError) else ""
+            print(f"  [economic:{key}] {error} {url}; keeping prior dated observation if available.")
+
     spy_prices = prices_payload.get("SPY") or []
     sp500_last = spy_prices[-1] if spy_prices else None
     sp500_ma200 = calculate_sma(spy_prices, 200)
@@ -327,11 +348,10 @@ def build_economic_payload(prices_payload):
     payload = {
         "lastUpdated": today,
         "source": "BLS (LNS14000000), Yahoo Finance (SPY proxy), FRED (T10Y3M), US500.com",
-        "unemployment": unemployment,
+        **values,
         "sp500_ma200": round(sp500_ma200, 4) if sp500_ma200 is not None else None,
         "sp500_last": sp500_last,
-        "sp500_dividend_yield": sp500_dividend_yield,
-        "t10y3m_spread": t10y3m,
+        "updateFailures": failed,
         "notes": {
             "unemployment_source": "BLS: LNS14000000 (Civilian Unemployment Rate)",
             "sp500_source": "Calculated from SPY daily adjusted closes",
@@ -340,7 +360,18 @@ def build_economic_payload(prices_payload):
             "update_frequency": "Monthly for unemployment, Daily for SPY prices and DGA risk indicators"
         }
     }
-    return payload
+    return payload, failed
+
+
+def read_prior_payload(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        print(f"WARNING: Could not read prior file {path}: {error}")
+        return {}
 
 
 def main():
@@ -367,49 +398,30 @@ def main():
             failed.append(symbol)
         time.sleep(0.25)
 
-    if not price_maps:
-        print("\nERROR: No price data fetched. Yahoo may be blocked or unavailable.")
-        sys.exit(1)
-
-    if failed:
-        print(f"\nWARNING: Failed tickers: {', '.join(failed)}")
-        print("   The output will include only successfully fetched tickers.")
-
-    try:
-        payload = build_aligned_payload(price_maps)
-    except Exception as e:
-        print(f"\nERROR: Could not build aligned payload: {e}")
-        sys.exit(1)
-
     output_path = Path(OUTPUT_PATH)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-
+    price_updated = False
     try:
-        economic_payload = build_economic_payload(payload)
-    except Exception as e:
-        print(f"\nWARNING: Could not update {ECONOMIC_OUTPUT_PATH}: {e}")
-        economic_payload = None
+        if failed:
+            raise RuntimeError(f"Failed tickers: {', '.join(failed)}")
+        payload = build_aligned_payload(price_maps)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+        price_updated = True
+    except (RuntimeError, OSError, ValueError) as error:
+        print(f"ERROR [prices]: {error}; existing price file retained.")
+        payload = read_prior_payload(output_path)
 
-    if economic_payload:
-        economic_path = Path(ECONOMIC_OUTPUT_PATH)
-        economic_path.parent.mkdir(parents=True, exist_ok=True)
-        economic_path.write_text(json.dumps(economic_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    economic_path = Path(ECONOMIC_OUTPUT_PATH)
+    economic_path.parent.mkdir(parents=True, exist_ok=True)
+    previous = read_prior_payload(economic_path)
+    economic_payload, failed = build_economic_payload(payload, previous)
+    economic_path.write_text(json.dumps(economic_payload, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
 
-    print(f"\nSaved {OUTPUT_PATH}")
-    print(f"   Tickers: {len(price_maps)}/{len(TICKERS)}")
-    print(f"   Trading days: {payload['meta']['tradingDays']}")
-    print(f"   Date range: {payload['meta']['dateRange']['from']} ~ {payload['meta']['dateRange']['to']}")
-    print(f"   Date: {payload['meta']['lastUpdated']}")
-    if economic_payload:
-        latest_unemployment = economic_payload["unemployment"][-1]
-        print(f"\nSaved {ECONOMIC_OUTPUT_PATH}")
-        print(f"   UNRATE: {latest_unemployment['date']} = {latest_unemployment['value']}%")
-        print(f"   SPY last: {economic_payload['sp500_last']}")
-        print(f"   SPY SMA200: {economic_payload['sp500_ma200']}")
-        print(f"   S&P 500 dividend yield: {economic_payload['sp500_dividend_yield']['value']}%")
-        print(f"   T10Y3M spread: {economic_payload['t10y3m_spread']['value']}%")
+    if price_updated:
+        print(f"Saved {OUTPUT_PATH}: {payload['meta']['tradingDays']} aligned observations.")
+    print(f"Saved {ECONOMIC_OUTPUT_PATH}; inputs not refreshed: {', '.join(failed) or 'none'}.")
+    return PARTIAL_UPDATE_EXIT if failed or not price_updated else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
